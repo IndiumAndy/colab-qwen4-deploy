@@ -1,17 +1,18 @@
 ---
 name: colab-qwen4-deploy
 description: >-
-  Deploy Qwen/Qwen4-35B-A3B-FP8 on a remote Google Colab GPU (G4 RTX PRO 6000 / H100 / A100)
-  via google-colab-cli, expose an OpenAI-compatible API through Cloudflare Quick Tunnel,
-  sync the Base URL and 512K/xhigh config into CC Switch (Pi) and ~/.pi/agent/models.json,
+  Deploy full-precision BF16 Qwen/Qwen4-35B-A3B (standard) or OpenUncensored/Qwen4-35B-A3B-Uncensored
+  (uncensored) on a remote Google Colab GPU (G4 RTX PRO 6000 96GB; FP8 fallback on H100 / A100) via
+  google-colab-cli, expose an OpenAI-compatible API through Cloudflare Quick Tunnel, sync the Base URL
+  and dual-model 512K/xhigh config into CC Switch (Pi), ~/.pi/agent/models.json, and ~/.pi/agent/settings.json,
   run anti-idle/anti-sleep keepalive, and verify zero-billing teardown.
-  Use when deploying Qwen4 on Colab, resizing context length, attaching a browser-allocated
-  GPU runtime, setting up keepalive, or stopping Colab and verifying zero billing.
+  Use when deploying Qwen4 (standard or uncensored) on Colab, resizing context length, attaching a
+  browser-allocated GPU runtime, setting up keepalive, or stopping Colab and verifying zero billing.
 ---
 
-# Colab Qwen4-35B-A3B-FP8 Deployment SOP
+# Colab Qwen4-35B-A3B (Full BF16) Deployment SOP
 
-Deploy `Qwen/Qwen4-35B-A3B-FP8` on a Google Colab GPU with vLLM, expose a public OpenAI-compatible endpoint via Cloudflare Quick Tunnel, auto-sync the Base URL into **CC Switch (Pi)** and **`~/.pi/agent/models.json`**, and optionally keep the runtime alive against idle timeout and local sleep.
+Deploy full-precision BF16 `Qwen/Qwen4-35B-A3B` (standard) or `OpenUncensored/Qwen4-35B-A3B-Uncensored` (uncensored) on a Google Colab G4 (96GB Blackwell) GPU with vLLM (with `Qwen/Qwen4-35B-A3B-FP8` fallback on 80GB H100/A100), expose a public OpenAI-compatible endpoint via Cloudflare Quick Tunnel, auto-sync the Base URL and dual-model config into **CC Switch (Pi)**, **`~/.pi/agent/models.json`**, and **`~/.pi/agent/settings.json`**, and optionally keep the runtime alive against idle timeout and local sleep.
 
 *(All bundled scripts below live in `scripts/` alongside this `SKILL.md`.)*
 
@@ -68,9 +69,9 @@ Priority: **`G4` (RTX PRO 6000 96GB) → `H100` → `A100`** (avoid L4 unless th
 
 ---
 
-## 2. Install vLLM Nightly, CUDA Compat & `cloudflared`
+## 2. Install vLLM Nightly, Precompiled FlashInfer Kernels, CUDA Compat & `cloudflared`
 
-Do **not** mount Google Drive; cache model weights (~62 GB) on Colab local disk (`/`, ~113 GB). Set `UV_NO_CACHE=1` to preserve disk headroom.
+Do **not** mount Google Drive; cache full BF16 model weights (~113.6 GB) on Colab local disk (`/`, ~236 GB overlay on G4). Set `UV_NO_CACHE=1` to preserve disk headroom (~110 GB free after download).
 
 ```bash
 $COLAB ssh -s qwen4 -- bash -s <<'REMOTE_EOF'
@@ -86,10 +87,13 @@ uv pip install --python /opt/vllm-venv/bin/python \
   --extra-index-url https://wheels.vllm.ai/nightly \
   vllm hf_transfer tiktoken
 
-# 2) CUDA 13.2 forward compatibility (fixes cudaErrorUnsupportedPtxVersion on Colab Driver 580 / CUDA 13.0)
+# 2) Precompiled FlashInfer cubin + SM120f JIT cache (prevents 24-thread nvcc host-RAM OOM kill on BF16)
+/opt/vllm-venv/bin/vllm download-kernels
+
+# 3) CUDA 13.2 forward compatibility (fixes cudaErrorUnsupportedPtxVersion on Colab Driver 580 / CUDA 13.0)
 DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends cuda-compat-13-2
 
-# 3) cloudflared binary
+# 4) cloudflared binary
 if ! command -v cloudflared >/dev/null 2>&1; then
   curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /usr/local/bin/cloudflared
   chmod +x /usr/local/bin/cloudflared
@@ -101,14 +105,29 @@ REMOTE_EOF
 
 ## 3. Launch vLLM & Cloudflare Quick Tunnel (Detached)
 
+### Model Variant Selection (Standard vs Uncensored — Full BF16 Default on G4)
+
+| Request Type | Hugging Face Model ID | Precision / Size | Recommended Flags & Perf |
+| :--- | :--- | :--- | :--- |
+| **Standard (default on G4)** | `Qwen/Qwen4-35B-A3B` | **Full BF16 lossless** (~113.6 GB disk, ~70 GB weights + 15 GB FP8 KV ≈ 90 GB VRAM; 20B PLE ~40 GB in 176 GB host RAM) | `--gpu-memory-utilization 0.94 --max-model-len 524288 --max-num-seqs 128` → ~1.25M KV tokens (2.39x @ 512K), ~166 tok/s (`xhigh` + MTP) |
+| **Uncensored (on G4)** | `OpenUncensored/Qwen4-35B-A3B-Uncensored` | **Full BF16 lossless** (~113.6 GB disk, ~70 GB weights + 15 GB FP8 KV ≈ 90 GB VRAM; 20B PLE ~40 GB in 176 GB host RAM) | `--gpu-memory-utilization 0.94 --max-model-len 524288 --max-num-seqs 128` → ~1.25M KV tokens (2.39x @ 512K), ~166 tok/s (`xhigh` + MTP) |
+| **80GB GPU Fallback (`H100` / `A100`)** | `Qwen/Qwen4-35B-A3B-FP8` | Official FP8 (~60 GB disk, ~38 GB VRAM) | `--gpu-memory-utilization 0.90 --max-model-len 131072` (or `262144` if headroom allows); pass `--model-id Qwen/Qwen4-35B-A3B-FP8` to `sync_pi_qwen4.py` |
+
+- **Why `OpenUncensored/Qwen4-35B-A3B-Uncensored`**: preserves **all 31 `mtp.*` tensors**, 333 Vision tensors, and 137 PLE tensors in lossless BF16. Do **not** use `OBLITERATUS/Qwen4-35B-A3B-OBLITERATED` with MTP (its `model.safetensors.index.json` has `mtp_keys=0`).
+- **BF16 G4 Safeguards (Mandatory for both `Qwen/Qwen4-35B-A3B` and `OpenUncensored/Qwen4-35B-A3B-Uncensored`)**:
+  1. Run `/opt/vllm-venv/bin/vllm download-kernels` before launch (otherwise `flashinfer` spawns 24 parallel `nvcc/cicc` jobs while `EngineCore` holds 77 GiB pinned host RAM for the BF16 PLE table, triggering the Linux OOM killer).
+  2. Export `VLLM_ENGINE_READY_TIMEOUT_S=1800` and `MAX_JOBS=4` (113.6 GB cold download + overlayfs shard loading exceeds vLLM's default 600s startup timeout).
+  3. Pass `--gpu-memory-utilization 0.94 --max-num-seqs 128` (default `1024` exceeds the ~508 available Mamba cache blocks in BF16 on 96GB G4).
+  4. When switching models on an existing VM, delete the previous model cache under `/root/.cache/huggingface/hub/models--*` first to keep disk headroom safe within Colab's 236 GB overlay.
+
 ### GPU-Specific Flags
 - **G4 (RTX PRO 6000 Blackwell, 96 GB, SM120)**:
   - Use `--kv-cache-dtype fp8` + `--attention-config.indexer_kv_dtype fp8` (`nvfp4` QSA kernel raises `NotImplementedError` on SM120 / `DeviceCapability(12, 0)`).
-  - Use `--max-model-len 524288` (512K fits comfortably with ~3.17M KV cache tokens / ~6x concurrency).
-- **H100 (80 GB, SM90)**: Try `--kv-cache-dtype nvfp4` first (fall back to `fp8` on error), `--max-model-len 131072`.
-- **A100 (80 GB, SM80)**: Use `--kv-cache-dtype fp8` (or omit for default `auto` if unsupported), `--max-model-len 131072`.
+  - Use `--max-model-len 524288 --max-num-seqs 128 --gpu-memory-utilization 0.94` (512K fits full BF16 with ~1.25M KV cache tokens / ~2.39x concurrency).
+- **H100 (80 GB, SM90)**: Fall back to `Qwen/Qwen4-35B-A3B-FP8`; try `--kv-cache-dtype nvfp4` first (fall back to `fp8` on error), `--max-model-len 131072`.
+- **A100 (80 GB, SM80)**: Fall back to `Qwen/Qwen4-35B-A3B-FP8`; use `--kv-cache-dtype fp8` (or omit for default `auto` if unsupported), `--max-model-len 131072`.
 - **MTP Speculative Decoding**: Enable `--speculative-config '{"method":"mtp","num_speculative_tokens":3,"index_share_for_mtp_iteration":true}'`; drop only if a kernel error occurs.
-- **Engram 20B N-gram table**: Automatically offloaded to host RAM (`cpu_offload=True`, ~20.5 GiB).
+- **Engram 20B N-gram table**: Automatically offloaded to host RAM (`cpu_offload=True`, ~40 GiB in BF16 / ~20.5 GiB in FP8).
 
 ### Launch Script (Detached so SSH Returns Immediately)
 
@@ -122,15 +141,22 @@ export CUDA_HOME="/usr/local/cuda"
 export LD_LIBRARY_PATH="/usr/local/cuda-13.2/compat:${LD_LIBRARY_PATH:-}"
 export HF_HUB_ENABLE_HF_TRANSFER=1
 export HF_XET_HIGH_PERFORMANCE=1
+export VLLM_ENGINE_READY_TIMEOUT_S=1800
+export MAX_JOBS=4
 
-exec /opt/vllm-venv/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 \
+# Standard (default): Qwen/Qwen4-35B-A3B
+# Uncensored:         OpenUncensored/Qwen4-35B-A3B-Uncensored
+MODEL_ID="${MODEL_ID:-Qwen/Qwen4-35B-A3B}"
+
+exec /opt/vllm-venv/bin/vllm serve "${MODEL_ID}" \
   --host 0.0.0.0 \
   --port 8000 \
   --trust-remote-code \
   --enable-prefix-caching \
   --tensor-parallel-size 1 \
-  --gpu-memory-utilization 0.90 \
+  --gpu-memory-utilization 0.94 \
   --max-model-len 524288 \
+  --max-num-seqs 128 \
   --disable-flashinfer-autotune \
   --kv-cache-dtype fp8 \
   --attention-config.indexer_kv_dtype fp8 \
@@ -161,7 +187,7 @@ REMOTE_EOF
 
 ---
 
-## 4. Auto-Sync CC Switch (Pi) & `~/.pi/agent/models.json`
+## 4. Auto-Sync CC Switch (Pi), `~/.pi/agent/models.json` & `settings.json`
 
 Run immediately after obtaining the new `trycloudflare.com` URL (and again if the tunnel URL ever rotates):
 
@@ -173,17 +199,23 @@ python3 scripts/sync_pi_qwen4.py \
   --max-tokens 32768
 ```
 
+### Dual-Model Sync Rule (Prevent `Provider error` in Pi / T3 Code)
+- **Always keep BOTH full BF16 models registered** under `qwen4-colab` (standard `Qwen/Qwen4-35B-A3B` AND uncensored `OpenUncensored/Qwen4-35B-A3B-Uncensored`), sharing the same live `baseUrl`. Never delete one model entry when deploying the other — removing a model ID that `~/.pi/agent/settings.json` or T3 Code's cached catalog still references triggers an immediate client-side `Provider error` before any request reaches vLLM.
+- Deploy **standard** → select `Qwen/Qwen4-35B-A3B`; deploy **uncensored** → select `OpenUncensored/Qwen4-35B-A3B-Uncensored`.
+- When adding a brand-new model ID for the first time, refresh Pi's provider catalog in T3 Code (Settings → Providers → Pi, or reload T3 Code) so the dropdown displays the new model.
+
 What this handles automatically:
-- Updates **`~/.cc-switch/cc-switch.db`** (`providers` table, `app_type='pi'`, `id=<provider-id>`) with WAL-safe `busy_timeout=5000` (skipped gracefully if CC Switch is not installed).
-- Atomically updates **`~/.pi/agent/models.json`** with the identical provider config so Pi picks up the new URL immediately without being overwritten on the next CC Switch sync.
-- Preserves any existing `apiKey`, enforces `maxTokens >= 32768`, and writes Qwen4's native `thinkingLevelMap` (`off:"none"`, `low:"low"`, `high:"high"`, `xhigh:"xhigh"`) + `compat` so **`xhigh` thinking** and clean thinking-off work in Pi.
+- Updates **`~/.cc-switch/cc-switch.db`** (`providers` table, `app_type='pi'`, `id=<provider-id>`) with both managed models and WAL-safe `busy_timeout=5000` (skipped gracefully if CC Switch is not installed).
+- Atomically updates **`~/.pi/agent/models.json`** with the identical dual-model provider config so Pi picks up the new URL immediately without being overwritten on the next CC Switch sync.
+- Atomically updates **`~/.pi/agent/settings.json`** (`enabledModels`) to ensure both `qwen4-colab/Qwen/Qwen4-35B-A3B` and `qwen4-colab/OpenUncensored/Qwen4-35B-A3B-Uncensored` are enabled.
+- Preserves any existing `apiKey`, enforces `maxTokens >= 32768`, and writes Qwen4's native `thinkingLevelMap` (`off:"none"`, `low:"low"`, `high:"high"`, `xhigh:"xhigh"`) + `compat` on every managed model so **`xhigh` thinking** and clean thinking-off work in Pi.
 
 ---
 
 ## 5. Local `curl` Verification
 
 Run from the local machine against `https://<subdomain>.trycloudflare.com/v1`:
-1. **`GET /v1/models`**: confirm `Qwen/Qwen4-35B-A3B-FP8` and expected `max_model_len`.
+1. **`GET /v1/models`**: confirm `id` matches the deployed model (`Qwen/Qwen4-35B-A3B` or `OpenUncensored/Qwen4-35B-A3B-Uncensored`) and expected `max_model_len`.
 2. **Thinking Mode + Decode Speed**: streaming `POST /v1/chat/completions` with `reasoning_effort: "xhigh"` (or `"high"`) and `stream_options: {"include_usage": true}`; compute pure decode speed `(completion_tokens - 1) / (t_end - t_first_token)`.
    - *Note*: vLLM 0.35 outputs reasoning in `message.reasoning` / `delta.reasoning` (with `usage.completion_tokens_details.reasoning_tokens`).
 3. **Tool Calling**: minimal `get_weather` function test verifying `finish_reason == "tool_calls"`.
