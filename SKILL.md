@@ -109,21 +109,21 @@ REMOTE_EOF
 
 | Request Type | Hugging Face Model ID | Precision / Size | Recommended Flags & Perf |
 | :--- | :--- | :--- | :--- |
-| **Standard (default on G4)** | `Qwen/Qwen4-35B-A3B` | **Full BF16 lossless** (~113.6 GB disk, ~70 GB weights + 15 GB FP8 KV ≈ 90 GB VRAM; 20B PLE ~40 GB in 176 GB host RAM) | `--gpu-memory-utilization 0.94 --max-model-len 524288 --max-num-seqs 128` → ~1.25M KV tokens (2.39x @ 512K), ~166 tok/s (`xhigh` + MTP) |
-| **Uncensored (on G4)** | `OpenUncensored/Qwen4-35B-A3B-Uncensored` | **Full BF16 lossless** (~113.6 GB disk, ~70 GB weights + 15 GB FP8 KV ≈ 90 GB VRAM; 20B PLE ~40 GB in 176 GB host RAM) | `--gpu-memory-utilization 0.94 --max-model-len 524288 --max-num-seqs 128` → ~1.25M KV tokens (2.39x @ 512K), ~166 tok/s (`xhigh` + MTP) |
+| **Standard (default on G4)** | `Qwen/Qwen4-35B-A3B` | **Full BF16 lossless** (~113.6 GB disk, ~70 GB weights + 16.9 GB NVFP4 KV ≈ 92 GB VRAM; 20B PLE ~40 GB in 176 GB host RAM) | `--gpu-memory-utilization 0.96 --max-model-len 524288 --max-num-seqs 128 --kv-cache-dtype nvfp4 --attention-config.indexer_kv_dtype fp8` → **~2.34M KV tokens (4.47x @ 512K)**, **~165–300 tok/s** (`xhigh` + MTP) |
+| **Uncensored (on G4)** | `OpenUncensored/Qwen4-35B-A3B-Uncensored` | **Full BF16 lossless** (~113.6 GB disk, ~70 GB weights + 16.9 GB NVFP4 KV ≈ 92 GB VRAM; 20B PLE ~40 GB in 176 GB host RAM) | `--gpu-memory-utilization 0.96 --max-model-len 524288 --max-num-seqs 128 --kv-cache-dtype nvfp4 --attention-config.indexer_kv_dtype fp8` → **~2.34M KV tokens (4.47x @ 512K)**, **~165–300 tok/s** (`xhigh` + MTP) |
 | **80GB GPU Fallback (`H100` / `A100`)** | `Qwen/Qwen4-35B-A3B-FP8` | Official FP8 (~60 GB disk, ~38 GB VRAM) | `--gpu-memory-utilization 0.90 --max-model-len 131072` (or `262144` if headroom allows); pass `--model-id Qwen/Qwen4-35B-A3B-FP8` to `sync_pi_qwen4.py` |
 
 - **Why `OpenUncensored/Qwen4-35B-A3B-Uncensored`**: preserves **all 31 `mtp.*` tensors**, 333 Vision tensors, and 137 PLE tensors in lossless BF16. Do **not** use `OBLITERATUS/Qwen4-35B-A3B-OBLITERATED` with MTP (its `model.safetensors.index.json` has `mtp_keys=0`).
 - **BF16 G4 Safeguards (Mandatory for both `Qwen/Qwen4-35B-A3B` and `OpenUncensored/Qwen4-35B-A3B-Uncensored`)**:
   1. Run `/opt/vllm-venv/bin/vllm download-kernels` before launch (otherwise `flashinfer` spawns 24 parallel `nvcc/cicc` jobs while `EngineCore` holds 77 GiB pinned host RAM for the BF16 PLE table, triggering the Linux OOM killer).
   2. Export `VLLM_ENGINE_READY_TIMEOUT_S=1800` and `MAX_JOBS=4` (113.6 GB cold download + overlayfs shard loading exceeds vLLM's default 600s startup timeout).
-  3. Pass `--gpu-memory-utilization 0.94 --max-num-seqs 128` (default `1024` exceeds the ~508 available Mamba cache blocks in BF16 on 96GB G4).
+  3. Pass `--gpu-memory-utilization 0.96 --max-num-seqs 128` (default `1024` exceeds the ~508 available Mamba cache blocks in BF16 on 96GB G4).
   4. When switching models on an existing VM, delete the previous model cache under `/root/.cache/huggingface/hub/models--*` first to keep disk headroom safe within Colab's 236 GB overlay.
 
 ### GPU-Specific Flags
 - **G4 (RTX PRO 6000 Blackwell, 96 GB, SM120)**:
-  - Use `--kv-cache-dtype fp8` + `--attention-config.indexer_kv_dtype fp8` (`nvfp4` QSA kernel raises `NotImplementedError` on SM120 / `DeviceCapability(12, 0)`).
-  - Use `--max-model-len 524288 --max-num-seqs 128 --gpu-memory-utilization 0.94` (512K fits full BF16 with ~1.25M KV cache tokens / ~2.39x concurrency).
+  - Use **`--kv-cache-dtype nvfp4` + `--attention-config.indexer_kv_dtype fp8`** (`vLLM 0.35.0rc1.dev411+` enables Qwen4 native QAT NVFP4 KV cache on SM120 via `qsa_nvfp4_triton`, nearly doubling KV capacity over `fp8`; fall back to `--kv-cache-dtype fp8` only on older vLLM builds that reject `major == 12`).
+  - Use `--max-model-len 524288 --max-num-seqs 128 --gpu-memory-utilization 0.96` (512K fits full BF16 with **~2.34M KV cache tokens / ~4.47x concurrency**).
 - **H100 (80 GB, SM90)**: Fall back to `Qwen/Qwen4-35B-A3B-FP8`; try `--kv-cache-dtype nvfp4` first (fall back to `fp8` on error), `--max-model-len 131072`.
 - **A100 (80 GB, SM80)**: Fall back to `Qwen/Qwen4-35B-A3B-FP8`; use `--kv-cache-dtype fp8` (or omit for default `auto` if unsupported), `--max-model-len 131072`.
 - **MTP Speculative Decoding**: Enable `--speculative-config '{"method":"mtp","num_speculative_tokens":3,"index_share_for_mtp_iteration":true}'`; drop only if a kernel error occurs.
@@ -154,11 +154,11 @@ exec /opt/vllm-venv/bin/vllm serve "${MODEL_ID}" \
   --trust-remote-code \
   --enable-prefix-caching \
   --tensor-parallel-size 1 \
-  --gpu-memory-utilization 0.94 \
+  --gpu-memory-utilization 0.96 \
   --max-model-len 524288 \
   --max-num-seqs 128 \
   --disable-flashinfer-autotune \
-  --kv-cache-dtype fp8 \
+  --kv-cache-dtype nvfp4 \
   --attention-config.indexer_kv_dtype fp8 \
   --enable-auto-tool-choice \
   --tool-call-parser qwen4 \
